@@ -39,21 +39,24 @@ plugin/
 ```
 渲染结束
    │
-   ├─ 通道 A: EVMSG_RAYTRACER_FINISHED  ─┐
-   └─ 通道 B: 1s 心跳, True→False 落沿 ──┤
-                                          ▼
-                                    _arm(): 读配置, 算 deadline
-                                          ▼
-                          每 250ms... 不, 每 1s 检查 time >= deadline
-                                          ▼
-                                    _tick(): 读配置, 冷却检查
-                                          ▼
-   core.cleanup(cfg, log, output_resolver)
-       ├─ resolve_roots()      取扫描根（含 <render_output> 解析 + root_override）
-       ├─ find_targets()       枚举根下名字命中的子目录
-       ├─ check()              逐条护栏校验
-       └─ send_to_recycle_bin() / _purge()
+   ├─ 通道 A: EVMSG_RAYTRACER_FINISHED  ─────────┐
+   ├─ 通道 B: 1s 心跳, CHECKISRUNNING 落沿 ──────┤
+   │                                             ▼
+   │                                       _arm(): 算 deadline
+   │                                             ▼
+   │                                    _tick(): 冷却检查
+   │                                             │
+   └─ 通道 C: 每 5s _sweep()（不渲染时）──────────┤
+         判据: 目录里有比 _since 更新的文件        │
+                                                 ▼
+                          core.cleanup(cfg, log, output_resolver, min_mtime, quiet)
+                              ├─ resolve_roots()   取扫描根（含 <render_output> / root_override）
+                              ├─ find_targets()    枚举根下名字命中的子目录
+                              ├─ check()           逐条护栏校验（含盘根拒绝 / min_mtime）
+                              └─ send_to_recycle_bin() / _purge()
 ```
+
+三条通道共用 `cooldown_s`，重复触发会被吞掉。A、B 负责图片查看器渲染，C 负责渲染队列——后者的心跳消息会被主线程阻塞，只能靠轮询兜底。
 
 ## 5. 不能破坏的不变量
 
@@ -122,6 +125,37 @@ ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
 ```
 
 返回 0 且目标已消失才算成功。`IFileOperation` 的 COM 方案在 C4D 里权限和初始化都更麻烦，不要换。
+
+### 6.8 渲染队列会让「状态落沿」彻底失效
+
+用户从 **渲染队列（Render Queue）** 批量渲染时不触发清理。原因：队列运行时主线程被占满，`MSG_TIMER` 全部积压，等队列结束才一起送达。那时 `CheckIsRunning(EXTERNALRENDERING)` 已经是 `False`，`_was_rendering` 从没被置 `True`，**边沿永远等不到**。
+
+修复思路：**不要依赖消息的及时性**。`CleanupRunner._sweep()` 每 5 秒（`SWEEP_INTERVAL`）在非渲染状态下扫一次输出目录，只要 `mat`/`obj` 里有比 `_since`（本次监视线程启动时间）更新的文件就清理。
+
+配套要点：
+
+- `_busy_flags()` 返回 `(队列在渲染, 外部渲染在跑)`，任一为真都不动手。`IsRendering()` 在队列结束后可能残留 `True`，用 `GetElementStatus(i)` 复核：所有元素都是 `RM_FINISHED/RM_STOPPED/RM_ERROR` 就当已结束
+- `core.cleanup(min_mtime=...)` 过滤历史遗留目录，避免插件启动时把以前留下的 `mat`/`obj` 一起清掉
+- `quiet=True` 抑制「没找到目标」的日志，否则每 5 秒刷一条
+- `all_output_roots()` 遍历**所有打开文档**的渲染设置，并且从**渲染队列登记的 `.c4d` 路径**反推输出目录
+
+### 6.9 批量渲染时活动文档是临时副本，根目录会退化成盘根
+
+这是最坑的一条。队列渲染期间，`GetActiveDocument()` 返回的是**未保存的临时副本**：
+
+```
+活动文档=(未保存)
+RDATA_PATH=./$pass/$prj$res
+→ os.path.abspath 拼出来变成  \
+```
+
+原来的实现直接把 `\` 当扫描根，等于拿整个盘去匹配 `mat`——盘根下要是正好有个同名目录就会被删。两层修复，缺一不可：
+
+1. `all_output_roots()`：文档没有 `GetDocumentPath()` 且路径是相对的就**跳过该文档**；得到的结果再过一遍 `core.is_drive_root()`，盘根一律丢弃
+2. 根目录改为**双来源**：所有打开文档 + `batch.GetElement(i)` 返回的场景文件所在目录。队列元素路径在渲染全程有效，是批量渲染唯一可靠的来源
+3. `_roots()` 缓存最后一次非空结果（`_roots_last_good`），一次解析失败不会让后续全部失效
+
+改动这块时，任何"把相对路径 abspath 一下就当目录用"的写法都要先想清楚基准目录在哪。
 
 ## 7. 常见改造任务
 
