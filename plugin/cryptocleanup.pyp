@@ -26,6 +26,7 @@ import c4d
 CMD_PLUGIN_ID = 1057722
 MSG_PLUGIN_ID = 1057721
 PLUGIN_TITLE = "渲染后删除文件夹"
+PLUGIN_VERSION = "2026-11-27.4"
 
 try:
     _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +43,11 @@ LOG_PATH = os.path.join(_HERE, "cryptocleanup.log")
 
 _LOG = core.make_logger(LOG_PATH)
 _EVMSG_DONE = getattr(c4d, "EVMSG_RAYTRACER_FINISHED", None)
+
+# 渲染队列元素状态（部分版本未必全部导出，取不到就跳过对应判断）
+_RM_DONE_STATES = {getattr(c4d, name, None) for name in
+                   ("RM_FINISHED", "RM_STOPPED", "RM_ERROR", "RM_ERROR2")}
+_RM_DONE_STATES.discard(None)
 
 
 def raw_output_path():
@@ -71,16 +77,137 @@ def render_output_dir():
     return core.nearest_existing_root(raw)
 
 
+def all_output_roots():
+    """
+    收集所有打开文档的渲染输出根目录。
+    渲染队列里的批量任务未必是「当前活动文档」，只看 ActiveDocument 会漏。
+    """
+    roots = []
+    doc = c4d.documents.GetFirstDocument()
+    while doc is not None:
+        try:
+            rdata = doc.GetActiveRenderData()
+            if rdata is not None:
+                raw = str(rdata[c4d.RDATA_PATH] or "").replace("\\", "/")
+                if raw:
+                    doc_path = doc.GetDocumentPath() or ""
+                    if not os.path.isabs(raw):
+                        # 相对路径 + 文档没保存（批量渲染时活动文档是临时副本）→ 无法定位，直接跳过
+                        if not doc_path:
+                            doc = doc.GetNext()
+                            continue
+                        raw = os.path.join(doc_path, raw)
+                    root = core.nearest_existing_root(raw)
+                    if root and not core.is_drive_root(root):
+                        roots.append(root)
+        except Exception:
+            pass
+        doc = doc.GetNext()
+
+    uniq = []
+    seen = set()
+    for r in roots:
+        key = os.path.normcase(os.path.abspath(r))
+        if key not in seen:
+            seen.add(key)
+            uniq.append(r)
+
+    # 渲染队列：直接用队列里登记的 .c4d 路径推输出目录。
+    # 批量渲染时活动文档是未保存的临时副本，靠文档取路径会失败，这条才是可靠来源。
+    try:
+        batch = c4d.documents.GetBatchRender()
+        if batch is not None:
+            for i in range(batch.GetElementCount()):
+                try:
+                    scene = batch.GetElement(i)
+                except Exception:
+                    continue
+                if not scene:
+                    continue
+                folder = os.path.dirname(os.path.normpath(str(scene).replace("\\", "/")))
+                if folder and not core.is_drive_root(folder):
+                    key = os.path.normcase(os.path.abspath(folder))
+                    if key not in seen:
+                        seen.add(key)
+                        uniq.append(folder)
+    except Exception:
+        pass
+
+    return uniq
+
+
 # ---------------------------------------------------------------- 设置界面
 
 ID_ENABLED = 1001
 ID_NAMES = 1002
 ID_DELAY = 1003
+ID_CLEAN_NOW = 1004
+ID_DIAG = 1005
 ID_GROUP_MAIN = 1100
 ID_GROUP_DELAY = 1101
+ID_GROUP_ACTIONS = 1102
 ID_LBL_NAMES = 1200
 ID_LBL_WAIT = 1201
 ID_LBL_SEC = 1202
+
+
+def diagnose(log):
+    """把当前状态写进日志，用于定位「为什么不删」。"""
+    log("===== 诊断报告 =====")
+    log("C4D=%s  Python=%s" % (c4d.GetC4DVersion(), sys.version.split()[0]))
+
+    try:
+        batch = c4d.documents.GetBatchRender()
+        if batch is not None:
+            log("BatchRender: IsRendering=%s 任务数=%s" % (batch.IsRendering(), batch.GetElementCount()))
+            for i in range(batch.GetElementCount()):
+                try:
+                    log("  任务[%d] 状态=%s 文件=%s"
+                        % (i, batch.GetElementStatus(i), batch.GetElement(i)))
+                except Exception as exc:
+                    log("  任务[%d] 读取失败: %r" % (i, exc))
+        else:
+            log("BatchRender: 取不到对象")
+    except Exception as exc:
+        log("BatchRender 读取失败: %r" % exc)
+
+    try:
+        log("CheckIsRunning(EXTERNALRENDERING)=%s"
+            % bool(c4d.CheckIsRunning(c4d.CHECKISRUNNING_EXTERNALRENDERING)))
+    except Exception as exc:
+        log("CheckIsRunning 失败: %r" % exc)
+
+    doc = c4d.documents.GetActiveDocument()
+    if doc is not None:
+        rdata = doc.GetActiveRenderData()
+        log("活动文档=%s" % (doc.GetDocumentPath() or "(未保存)"))
+        log("RDATA_PATH=%s" % (rdata[c4d.RDATA_PATH] if rdata is not None else "(无渲染设置)"))
+
+    roots = all_output_roots()
+    log("解析出的根目录=%r" % (roots,))
+    if not roots:
+        log("!! 根目录为空，扫描根本不会执行 —— 问题就在这里")
+
+    cfg, _err = core.load_config(CONFIG_PATH)
+    names = {str(n).strip().lower() for n in (cfg.get("names") or [])}
+    for root in roots:
+        if not os.path.isdir(root):
+            log("  [%s] 目录不存在" % root)
+            continue
+        try:
+            entries = sorted(os.listdir(root))
+        except Exception as exc:
+            log("  [%s] 读取失败: %r" % (root, exc))
+            continue
+        hits = [e for e in entries if e.lower() in names and os.path.isdir(os.path.join(root, e))]
+        log("  [%s] 子项=%d 命中=%r" % (root, len(entries), hits))
+        for h in hits:
+            p = os.path.join(root, h)
+            mt = core.newest_mtime(p)
+            log("     %s 最新文件=%s 回收站可用=%s"
+                % (h, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mt)) if mt else "空目录",
+                   core.has_recycle_bin(p)))
+    log("===== 诊断结束 =====")
 
 
 class SettingsDialog(c4d.gui.GeDialog):
@@ -107,6 +234,11 @@ class SettingsDialog(c4d.gui.GeDialog):
 
         self.GroupEnd()
 
+        self.GroupBegin(ID_GROUP_ACTIONS, c4d.BFH_LEFT, 2, 1, "")
+        self.AddButton(ID_CLEAN_NOW, c4d.BFH_LEFT, 0, 0, "立即清理一次")
+        self.AddButton(ID_DIAG, c4d.BFH_LEFT, 0, 0, "诊断（写日志）")
+        self.GroupEnd()
+
         self.AddDlgGroup(c4d.DLG_OK | c4d.DLG_CANCEL)
         return True
 
@@ -120,6 +252,24 @@ class SettingsDialog(c4d.gui.GeDialog):
         return True
 
     def Command(self, cid, msg):
+        if cid == ID_DIAG:
+            diagnose(_LOG)
+            c4d.gui.MessageDialog("诊断报告已写入日志：\n%s" % LOG_PATH)
+            return True
+
+        if cid == ID_CLEAN_NOW:
+            cfg, err = core.load_config(CONFIG_PATH)
+            if err:
+                _LOG(err)
+            cfg["dry_run"] = False
+            roots = all_output_roots()
+            _LOG("===== 手动清理（不限制时间）=====")
+            _LOG("根目录=%r" % (roots,))
+            res = core.cleanup(cfg, _LOG, output_resolver=lambda: roots)
+            c4d.gui.MessageDialog("命中 %d，移入回收站 %d，跳过 %d"
+                                  % (res.get("total", 0), res.get("deleted", 0), res.get("skipped", 0)))
+            return True
+
         if cid == c4d.DLG_OK:
             cfg, err = core.load_config(CONFIG_PATH)
             if err:
@@ -173,6 +323,7 @@ class SettingsCommand(c4d.plugins.CommandData):
 
 class CleanupRunner(c4d.plugins.MessageData):
     TICK_MS = 1000
+    SWEEP_INTERVAL = 5.0
 
     def __init__(self):
         self._active = False
@@ -180,6 +331,14 @@ class CleanupRunner(c4d.plugins.MessageData):
         self._retry = 0
         self._last_run = 0.0
         self._was_rendering = False
+        # 状态扫描：不依赖「渲染结束消息」，靠文件时间戳判断
+        self._since = time.time()          # 只清理晚于此刻产生的文件，避免清扫历史遗留
+        self._last_sweep = 0.0
+        self._busy_note = 0.0
+        self._skip_note = 0.0
+        self._prev_busy = False
+        self._roots_cache = (0.0, [])
+        self._roots_last_good = []
 
     # 常驻 1s 心跳：既是兜底触发源，也是延迟执行的计时器
     def GetTimer(self):
@@ -193,6 +352,7 @@ class CleanupRunner(c4d.plugins.MessageData):
 
             if mid == c4d.MSG_TIMER:
                 self._watch()
+                self._sweep()
                 if self._active and time.time() >= self._deadline:
                     self._tick()
                 return True
@@ -201,6 +361,101 @@ class CleanupRunner(c4d.plugins.MessageData):
             _LOG("CoreMessage 异常: %r" % exc)
             self._active = False
         return False
+
+    def _busy_flags(self):
+        """返回 (渲染队列是否在跑, 是否有外部渲染在跑)。"""
+        batch_run = False
+        ext_run = False
+        try:
+            batch = c4d.documents.GetBatchRender()
+            if batch is not None:
+                rendering = bool(batch.IsRendering())
+                if rendering:
+                    # IsRendering 可能在队列结束后残留 True，用元素状态复核
+                    count = batch.GetElementCount()
+                    statuses = []
+                    for i in range(count):
+                        try:
+                            statuses.append(batch.GetElementStatus(i))
+                        except Exception:
+                            pass
+                    if statuses and _RM_DONE_STATES and all(s in _RM_DONE_STATES for s in statuses):
+                        batch_run = False
+                    else:
+                        batch_run = True
+        except Exception:
+            pass
+        try:
+            ext_run = bool(c4d.CheckIsRunning(c4d.CHECKISRUNNING_EXTERNALRENDERING))
+        except Exception:
+            pass
+        return batch_run, ext_run
+
+    def _roots(self):
+        """
+        解析输出根目录。渲染队列期间活动文档是未保存的临时副本，解析结果为空，
+        这时回退到「最后一次已知有效的根目录」——否则队列一结束就无处可扫。
+        """
+        now = time.time()
+        if now - self._roots_cache[0] > 15.0:
+            fresh = all_output_roots()
+            if fresh:
+                self._roots_last_good = fresh
+                self._roots_cache = (now, fresh)
+            elif self._roots_last_good:
+                self._roots_cache = (now, self._roots_last_good)
+            else:
+                self._roots_cache = (now, [])
+        return self._roots_cache[1]
+
+    def _sweep(self):
+        """
+        状态扫描。渲染队列会把主线程占满，MSG_TIMER 积压到渲染结束后才一起到达，
+        此时渲染状态早已是 False，等不到落沿。所以按「目录里有新文件」来判定：
+        只要不在渲染，且 mat/obj 里有比本次监视起点更新的文件，就清理。
+        """
+        if self._active:
+            return
+        now = time.time()
+        if now - self._last_sweep < self.SWEEP_INTERVAL:
+            return
+        self._last_sweep = now
+
+        cfg, err = core.load_config(CONFIG_PATH)
+        if err:
+            return
+        if not cfg.get("enabled", True) or not cfg.get("sweep", True):
+            return
+
+        batch_run, ext_run = self._busy_flags()
+        busy = batch_run or ext_run
+        if self._prev_busy and not busy:
+            _LOG("渲染结束（队列=%s 外部=%s），开始扫描" % (batch_run, ext_run))
+        self._prev_busy = busy
+
+        if busy:
+            if now - self._busy_note >= 60.0:
+                self._busy_note = now
+                _LOG("跳过扫描：仍在渲染状态（队列=%s 外部=%s）" % (batch_run, ext_run))
+            return
+
+        roots = self._roots()
+        if not roots:
+            if now - self._busy_note >= 60.0:
+                self._busy_note = now
+                _LOG("跳过扫描：没解析出输出根目录（检查渲染设置的输出路径）")
+            return
+
+        res = core.cleanup(cfg, _LOG, output_resolver=lambda: roots,
+                           min_mtime=self._since, quiet=True)
+        if res.get("deleted"):
+            _LOG("状态扫描：根=%r 命中 %d，已处理 %d"
+                 % (roots, res.get("total", 0), res.get("deleted", 0)))
+            self._since = now
+        elif res.get("total") and now - self._skip_note >= 60.0:
+            self._skip_note = now
+            _LOG("状态扫描：根=%r 命中 %d，但全部跳过（看上方跳过原因）"
+                 % (roots, res.get("total", 0)))
 
     def _watch(self):
         try:
@@ -237,7 +492,10 @@ class CleanupRunner(c4d.plugins.MessageData):
 
         self._last_run = time.time()
         _LOG("开始处理，原始路径=%s  解析后=%s" % (raw_output_path(), render_output_dir()))
-        res = core.cleanup(cfg, _LOG, output_resolver=render_output_dir)
+        res = core.cleanup(cfg, _LOG, output_resolver=lambda: self._roots())
+
+        if res.get("deleted"):
+            self._since = time.time()
 
         if res.get("busy") and self._retry < int(cfg.get("max_retries", 5)):
             self._retry += 1
@@ -264,7 +522,7 @@ if __name__ == "__main__":
         dat=CleanupRunner(),
     )
     cfg, _err = core.load_config(CONFIG_PATH)
-    _LOG("插件注册：菜单=%s 后台=%s  版本=C4D %s  Python=%s"
-         % (ok_cmd, ok_msg, c4d.GetC4DVersion(), sys.version.split()[0]))
+    _LOG("插件注册：菜单=%s 后台=%s  版本=%s  C4D=%s  Python=%s"
+         % (ok_cmd, ok_msg, PLUGIN_VERSION, c4d.GetC4DVersion(), sys.version.split()[0]))
     _LOG("配置路径=%s" % CONFIG_PATH)
     _LOG("当前配置=%r" % (cfg,))
