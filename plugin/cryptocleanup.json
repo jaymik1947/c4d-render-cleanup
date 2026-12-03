@@ -15,6 +15,7 @@
   "root_override": null,
   "recursive": false,
   "min_depth": 3,
+  "sweep": true,
   "allow_network": false,
   "allow_permanent_fallback": false,
   "protect": []
