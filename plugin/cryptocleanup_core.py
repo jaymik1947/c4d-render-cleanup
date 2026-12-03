@@ -25,6 +25,7 @@ DEFAULTS = {
     "roots": [TOKEN_RENDER_OUTPUT],
     "recursive": False,
     "min_depth": 3,
+    "sweep": True,
     "root_override": None,
     "allow_network": False,
     "allow_permanent_fallback": False,
@@ -101,6 +102,26 @@ def nearest_existing_root(raw):
     return base
 
 
+def newest_mtime(path):
+    """目录内所有文件的最新修改时间；空目录返回 0。"""
+    newest = 0.0
+    for cur, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                newest = max(newest, os.path.getmtime(os.path.join(cur, name)))
+            except OSError:
+                pass
+    return newest
+
+
+def is_drive_root(path):
+    """盘根（C:\\ / D:\\）以及 UNC 共享根，一律不许当扫描根。"""
+    p = os.path.abspath(str(path))
+    drive, rest = os.path.splitdrive(p)
+    tail = [s for s in rest.replace("\\", "/").split("/") if s]
+    return len(tail) == 0
+
+
 def has_recycle_bin(path):
     """该磁盘卷上有没有回收站。没有的话 FOF_ALLOWUNDO 会变成永久删除。"""
     drive = os.path.splitdrive(os.path.abspath(path))[0]
@@ -132,10 +153,13 @@ def resolve_roots(cfg, output_resolver=None, log=None):
                 if log:
                     log("<render_output> 解析失败（渲染设置未指定输出路径？）")
                 continue
-            roots.append(resolved)
+            if isinstance(resolved, (list, tuple)):
+                roots.extend([str(r) for r in resolved if r])
+            else:
+                roots.append(resolved)
         else:
             roots.append(os.path.expandvars(os.path.expanduser(item)))
-    return [os.path.normpath(os.path.abspath(r)) for r in roots if r]
+    return [os.path.normpath(os.path.abspath(r)) for r in roots if r and not is_drive_root(r)]
 
 
 def find_targets(roots, names, recursive=False, log=None):
@@ -169,7 +193,7 @@ def find_targets(roots, names, recursive=False, log=None):
     return sorted(uniq.values(), key=lambda p: len(p), reverse=True)
 
 
-def check(path, cfg, roots, now=None):
+def check(path, cfg, roots, now=None, min_mtime=None):
     """返回 (可删?, 原因)。"""
     now = now if now is not None else time.time()
 
@@ -196,13 +220,12 @@ def check(path, cfg, roots, now=None):
         if npath == np or np.startswith(npath + "/"):
             return False, "命中保护路径: %s" % prot
 
-    newest = 0.0
-    for cur, _dirs, files in os.walk(path):
-        for name in files:
-            try:
-                newest = max(newest, os.path.getmtime(os.path.join(cur, name)))
-            except OSError:
-                pass
+    newest = newest_mtime(path)
+
+    # 只处理「本次监视线程启动之后」产生的文件，避免启动时把历史遗留目录清掉
+    if min_mtime is not None and newest and newest < float(min_mtime):
+        return False, "早于本次监视起点，跳过"
+
     quiet = float(cfg.get("quiet_s", 3.0))
     if newest and (now - newest) < quiet:
         return False, "文件仍在写入(%.1fs 内有改动)" % (now - newest)
@@ -268,7 +291,11 @@ def _purge(path):
     shutil.rmtree(path, onerror=_onerror)
 
 
-def cleanup(cfg, log=print, output_resolver=None):
+def cleanup(cfg, log=print, output_resolver=None, min_mtime=None, quiet=False):
+    """
+    min_mtime: 只处理修改时间晚于该时间戳的目录（用于「状态扫描」模式，避免清扫历史遗留）
+    quiet:     没有命中目标时不写日志（轮询调用时用，防止刷屏）
+    """
     result = {"total": 0, "deleted": 0, "skipped": 0, "busy": False, "dry_run": bool(cfg.get("dry_run", True))}
 
     if not cfg.get("enabled", True):
@@ -277,13 +304,15 @@ def cleanup(cfg, log=print, output_resolver=None):
 
     roots = resolve_roots(cfg, output_resolver, log)
     if not roots:
-        log("没有可用的输出根目录")
+        if not quiet:
+            log("没有可用的输出根目录")
         return result
 
     targets = find_targets(roots, cfg.get("names"), bool(cfg.get("recursive", False)), log)
     result["total"] = len(targets)
     if not targets:
-        log("输出目录下没有 mat/obj 文件夹: %s" % " | ".join(roots))
+        if not quiet:
+            log("输出目录下没有 mat/obj 文件夹: %s" % " | ".join(roots))
         return result
 
     if result["dry_run"]:
@@ -291,12 +320,14 @@ def cleanup(cfg, log=print, output_resolver=None):
 
     now = time.time()
     for path in targets:
-        ok, reason = check(path, cfg, roots, now)
+        ok, reason = check(path, cfg, roots, now, min_mtime)
         if not ok:
             if "仍在写入" in reason:
                 result["busy"] = True
-            log("跳过 %s —— %s" % (path, reason))
+            if "早于本次监视起点" not in reason:
+                log("跳过 %s —— %s" % (path, reason))
             result["skipped"] += 1
+            result["stale"] = result.get("stale", 0) + 1
             continue
         if result["dry_run"]:
             if has_recycle_bin(path):
