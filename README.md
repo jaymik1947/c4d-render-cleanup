@@ -10,7 +10,7 @@
 
 ![C4D](https://img.shields.io/badge/Cinema%204D-R2024%2B-1a1a1a?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square)
-![License](https://img.shields.io/badge/License-MIT-2ea44f?style=flat-square)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
 ---
 
@@ -125,4 +125,6 @@ docs/
 
 ## License
 
-MIT。随便改，随便发。
+[MIT + No Capture License (MITNC-1.1)](LICENSE)（源码公开，非 OSI 开源）
+
+个人、公司、商业项目均可免费使用、修改、分发、出售；仅排除用公开数据训练通用 AI 模型、却限制公众研究或对前沿模型做 VIP 门控的 AI 实验室。完整条款以 [LICENSE](LICENSE) 为准，许可证原文见 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
